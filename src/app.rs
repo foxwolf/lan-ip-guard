@@ -1,0 +1,406 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use eframe::egui::{self, Color32, RichText};
+use lan_ip_guard::config::{config_path, load_config, save_config, AddressEntry, AppConfig};
+use lan_ip_guard::engine::{AddressRuntime, AddressStatus, Engine, EngineCommand, EngineEvent};
+use lan_ip_guard::iface::{list_interfaces, NetInterface};
+use lan_ip_guard::parse::{parse_ipv4_list, parse_ipv4_token};
+use lan_ip_guard::platform::{is_elevated, privilege_hint};
+
+pub struct GuardApp {
+    engine: Engine,
+    interfaces: Vec<NetInterface>,
+    selected_iface: Option<String>,
+    entries: Vec<AddressEntry>,
+    runtime: HashMap<String, AddressRuntime>,
+    new_ip: String,
+    new_note: String,
+    running: bool,
+    elevated: bool,
+    logs: Vec<String>,
+    config_file: PathBuf,
+    banner: String,
+}
+
+impl GuardApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_fonts(&cc.egui_ctx);
+        let config_file = config_path();
+        let config = load_config(&config_file).unwrap_or_default();
+        let mut app = Self {
+            engine: Engine::start(),
+            interfaces: Vec::new(),
+            selected_iface: config.interface_id.clone(),
+            entries: config.addresses,
+            runtime: HashMap::new(),
+            new_ip: String::new(),
+            new_note: String::new(),
+            running: false,
+            elevated: is_elevated(),
+            logs: Vec::new(),
+            config_file,
+            banner: String::new(),
+        };
+        app.refresh_interfaces();
+        app.push_log(format!("配置文件：{}", app.config_file.display()));
+        if !app.elevated {
+            app.push_log(privilege_hint().to_string());
+        }
+        app
+    }
+
+    fn refresh_interfaces(&mut self) {
+        match list_interfaces() {
+            Ok(list) => {
+                self.interfaces = list;
+                if self
+                    .selected_iface
+                    .as_ref()
+                    .map(|id| self.interfaces.iter().any(|iface| &iface.id == id))
+                    != Some(true)
+                {
+                    self.selected_iface = self
+                        .interfaces
+                        .iter()
+                        .find(|iface| iface.is_up && !iface.ipv4.is_empty())
+                        .or_else(|| self.interfaces.first())
+                        .map(|iface| iface.id.clone());
+                }
+                self.banner.clear();
+            }
+            Err(err) => {
+                self.banner = err;
+            }
+        }
+        self.elevated = is_elevated();
+    }
+
+    fn persist(&mut self) {
+        let config = AppConfig {
+            interface_id: self.selected_iface.clone(),
+            addresses: self.entries.clone(),
+        };
+        if let Err(err) = save_config(&self.config_file, &config) {
+            self.push_log(format!("保存配置失败：{err}"));
+        }
+    }
+
+    fn push_log(&mut self, text: String) {
+        self.logs.push(text);
+        if self.logs.len() > 200 {
+            self.logs.remove(0);
+        }
+    }
+
+    fn add_addresses(&mut self) {
+        match parse_ipv4_list(&self.new_ip) {
+            Ok(list) => {
+                for ip in list {
+                    let ip_text = ip.to_string();
+                    if self.entries.iter().any(|entry| entry.ip == ip_text) {
+                        self.push_log(format!("{ip_text} 已在列表中"));
+                        continue;
+                    }
+                    self.entries.push(AddressEntry {
+                        ip: ip_text,
+                        note: self.new_note.trim().to_string(),
+                    });
+                }
+                self.new_ip.clear();
+                self.new_note.clear();
+                self.persist();
+            }
+            Err(err) => self.push_log(err.to_string()),
+        }
+    }
+
+    fn start_reserve(&mut self) {
+        let Some(interface_id) = self.selected_iface.clone() else {
+            self.push_log("请先选择网卡。".into());
+            return;
+        };
+        if self.entries.is_empty() {
+            self.push_log("请先添加要保留的 IPv4 地址。".into());
+            return;
+        }
+        for entry in &self.entries {
+            if let Err(err) = parse_ipv4_token(&entry.ip) {
+                self.push_log(format!("{}：{err}", entry.ip));
+                return;
+            }
+        }
+        self.persist();
+        let addresses = self
+            .entries
+            .iter()
+            .map(|entry| (entry.ip.clone(), entry.note.clone()))
+            .collect();
+        self.engine.send(EngineCommand::Start {
+            interface_id,
+            addresses,
+        });
+    }
+
+    fn stop_reserve(&mut self) {
+        self.engine.send(EngineCommand::Stop);
+    }
+
+    fn drain_events(&mut self) {
+        for event in self.engine.poll() {
+            match event {
+                EngineEvent::Status(runtime) => {
+                    self.runtime.insert(runtime.ip.clone(), runtime);
+                }
+                EngineEvent::Log(text) => self.push_log(text),
+                EngineEvent::Running(running) => self.running = running,
+            }
+        }
+    }
+}
+
+impl eframe::App for GuardApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.drain_events();
+        let ctx = ui.ctx().clone();
+        if self.running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.heading("局域网 IP 防冲突");
+            ui.label("在本机保留指定的局域网 IPv4 地址，使这些地址在网络上看起来已被占用，避免其他设备抢用造成冲突。");
+            ui.label("开始保留前会先探测；若地址已被其他设备使用，则不会抢占，并显示对方 MAC（如果能读到）。");
+            ui.add_space(4.0);
+        });
+
+        egui::Panel::bottom("bottom").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.label(RichText::new("运行日志").strong());
+            egui::ScrollArea::vertical()
+                .max_height(120.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for line in &self.logs {
+                        ui.label(line);
+                    }
+                });
+            ui.add_space(4.0);
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            if !self.elevated {
+                ui.colored_label(
+                    Color32::from_rgb(180, 90, 0),
+                    format!("当前不是管理员权限。{}", privilege_hint()),
+                );
+                ui.add_space(6.0);
+            } else {
+                ui.colored_label(Color32::from_rgb(0, 120, 60), "当前已具备管理员/root 权限，可以添加和释放地址。");
+                ui.add_space(6.0);
+            }
+
+            if !self.banner.is_empty() {
+                ui.colored_label(Color32::RED, &self.banner);
+            }
+
+            ui.horizontal(|ui| {
+                ui.label("网卡：");
+                let selected_text = self
+                    .selected_iface
+                    .as_ref()
+                    .and_then(|id| self.interfaces.iter().find(|iface| &iface.id == id))
+                    .map(|iface| iface.summary())
+                    .unwrap_or_else(|| "请选择网卡".into());
+                let before = self.selected_iface.clone();
+                egui::ComboBox::from_id_salt("iface")
+                    .width(620.0)
+                    .selected_text(selected_text)
+                    .show_ui(ui, |ui| {
+                        for iface in &self.interfaces {
+                            let label = format!(
+                                "{}{}",
+                                iface.summary(),
+                                if iface.is_up { "" } else { "  [未连接]" }
+                            );
+                            ui.selectable_value(&mut self.selected_iface, Some(iface.id.clone()), label);
+                        }
+                    });
+                if self.selected_iface != before {
+                    self.persist();
+                }
+                if ui.button("刷新网卡").clicked() {
+                    self.refresh_interfaces();
+                    self.persist();
+                }
+            });
+
+            if ui.button("保存当前选择").clicked() {
+                self.persist();
+                self.push_log("配置已保存。".into());
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("IPv4：");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_ip)
+                        .desired_width(220.0)
+                        .hint_text("例如 192.168.1.50，可填多个"),
+                );
+                ui.label("备注：");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_note)
+                        .desired_width(180.0)
+                        .hint_text("可选"),
+                );
+                if ui.button("添加").clicked() {
+                    self.add_addresses();
+                }
+            });
+
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .max_height(280.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("addr_grid")
+                        .striped(true)
+                        .num_columns(6)
+                        .min_col_width(80.0)
+                        .show(ui, |ui| {
+                            ui.strong("地址");
+                            ui.strong("备注");
+                            ui.strong("状态");
+                            ui.strong("MAC");
+                            ui.strong("说明");
+                            ui.strong("操作");
+                            ui.end_row();
+
+                            let mut remove_at = None;
+                            let mut notes_changed = false;
+                            for (idx, entry) in self.entries.iter_mut().enumerate() {
+                                ui.label(&entry.ip);
+                                let note_edit = ui.add_enabled(
+                                    !self.running,
+                                    egui::TextEdit::singleline(&mut entry.note).desired_width(120.0),
+                                );
+                                if note_edit.changed() {
+                                    notes_changed = true;
+                                }
+                                let runtime = self.runtime.get(&entry.ip);
+                                let status = runtime.map(|r| r.status).unwrap_or(AddressStatus::Idle);
+                                ui.colored_label(status_color(status), status.label());
+                                ui.label(
+                                    runtime
+                                        .and_then(|r| r.mac)
+                                        .map(|m| m.to_string())
+                                        .unwrap_or_else(|| "-".into()),
+                                );
+                                ui.label(
+                                    runtime
+                                        .map(|r| r.detail.as_str())
+                                        .unwrap_or("尚未开始保留"),
+                                );
+                                if ui
+                                    .add_enabled(!self.running, egui::Button::new("删除"))
+                                    .clicked()
+                                {
+                                    remove_at = Some(idx);
+                                }
+                                ui.end_row();
+                            }
+                            if let Some(idx) = remove_at {
+                                let removed = self.entries.remove(idx);
+                                self.runtime.remove(&removed.ip);
+                                notes_changed = true;
+                            }
+                            if notes_changed {
+                                self.persist();
+                            }
+                        });
+                });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.running, egui::Button::new("开始保留"))
+                    .clicked()
+                {
+                    self.start_reserve();
+                }
+                if ui
+                    .add_enabled(self.running, egui::Button::new("停止并释放"))
+                    .clicked()
+                {
+                    self.stop_reserve();
+                }
+                ui.label(if self.running {
+                    "保留进行中。程序会持续监测冲突。"
+                } else {
+                    "当前未保留。"
+                });
+            });
+        });
+
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.engine.send(EngineCommand::Stop);
+            self.persist();
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.engine.send(EngineCommand::Stop);
+        self.persist();
+    }
+}
+
+fn status_color(status: AddressStatus) -> Color32 {
+    match status {
+        AddressStatus::Idle => Color32::GRAY,
+        AddressStatus::Probing => Color32::from_rgb(40, 90, 180),
+        AddressStatus::Reserved => Color32::from_rgb(0, 130, 70),
+        AddressStatus::Conflict => Color32::from_rgb(190, 80, 0),
+        AddressStatus::Error => Color32::from_rgb(180, 30, 30),
+    }
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some((bytes, index)) = load_cjk_font() {
+        fonts.font_data.insert(
+            "cjk".into(),
+            std::sync::Arc::new(egui::FontData::from_blob(
+                std::sync::Arc::new(bytes),
+                index,
+            )),
+        );
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            family.insert(0, "cjk".into());
+        }
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            family.insert(0, "cjk".into());
+        }
+        ctx.set_fonts(fonts);
+    }
+}
+
+fn load_cjk_font() -> Option<(Vec<u8>, u32)> {
+    let candidates: &[(&str, u32)] = &[
+        ("C:\\Windows\\Fonts\\msyh.ttc", 0),
+        ("C:\\Windows\\Fonts\\msyh.ttf", 0),
+        ("C:\\Windows\\Fonts\\simhei.ttf", 0),
+        ("C:\\Windows\\Fonts\\simsun.ttc", 0),
+        ("C:\\Windows\\Fonts\\msyhbd.ttc", 0),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+        ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 2),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf", 0),
+        ("/System/Library/Fonts/STHeiti Light.ttc", 0),
+    ];
+    for (path, index) in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some((bytes, *index));
+        }
+    }
+    None
+}

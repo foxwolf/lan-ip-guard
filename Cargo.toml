@@ -1,0 +1,31 @@
+[package]
+name = "lan-ip-guard"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "在本机局域网上保留指定 IPv4 地址，避免其他设备占用造成 IP 冲突"
+license = "MIT"
+publish = false
+
+[dependencies]
+eframe = { version = "0.38.1", features = ["glow"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_UI_Shell",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
