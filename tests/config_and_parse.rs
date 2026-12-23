@@ -1,7 +1,9 @@
 use lan_ip_guard::config::{load_config, save_config, AddressEntry, AppConfig};
 use lan_ip_guard::conflict::{decide_claim, ClaimDecision, ProbeObservation};
 use lan_ip_guard::iface::MacAddr;
-use lan_ip_guard::parse::parse_ipv4_list;
+use lan_ip_guard::iface::{Ipv4Net, NetInterface};
+use lan_ip_guard::parse::{expand_ipv4_batch, parse_ipv4_list, plan_batch_add, ParseError};
+use std::net::Ipv4Addr;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,4 +43,39 @@ fn config_file_roundtrip_in_temp_dir() {
     save_config(&path, &config).unwrap();
     assert_eq!(load_config(&path).unwrap(), config);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn batch_range_expand_and_validate_without_lan() {
+    let expanded = expand_ipv4_batch("192.168.8.20-22\n192.168.8.30").unwrap();
+    assert_eq!(
+        expanded,
+        vec![
+            Ipv4Addr::new(192, 168, 8, 20),
+            Ipv4Addr::new(192, 168, 8, 21),
+            Ipv4Addr::new(192, 168, 8, 22),
+            Ipv4Addr::new(192, 168, 8, 30)
+        ]
+    );
+
+    let iface = NetInterface {
+        id: "eth-test".into(),
+        display_name: "测试网卡".into(),
+        mac: MacAddr::parse("02:00:00:00:00:01").unwrap(),
+        ipv4: vec![Ipv4Net::new(Ipv4Addr::new(192, 168, 8, 10), 24)],
+        is_up: true,
+        is_loopback: false,
+        index: 1,
+    };
+    let plan = plan_batch_add(
+        "192.168.8.20-21",
+        &iface,
+        &["192.168.8.20".into()],
+    )
+    .unwrap();
+    assert_eq!(plan.accepted, vec![Ipv4Addr::new(192, 168, 8, 21)]);
+    assert_eq!(plan.skipped_existing, vec![Ipv4Addr::new(192, 168, 8, 20)]);
+
+    let err = expand_ipv4_batch("10.1.0.1-10.1.2.1").unwrap_err();
+    assert!(matches!(err, ParseError::RangeTooLarge { .. }));
 }

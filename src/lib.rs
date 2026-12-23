@@ -17,4 +17,7 @@ pub use conflict::{
 };
 pub use engine::{Engine, EngineCommand, EngineEvent};
 pub use iface::{find_iface, Ipv4Net, MacAddr, NetInterface};
-pub use parse::{parse_ipv4_list, parse_ipv4_token, validate_reservation_ip, ParseError};
+pub use parse::{
+    expand_ipv4_batch, parse_ipv4_list, parse_ipv4_token, plan_batch_add, validate_reservation_ip,
+    BatchAddPlan, ParseError, MAX_BATCH_ADDRESSES,
+};

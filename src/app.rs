@@ -5,7 +5,8 @@ use eframe::egui::{self, Color32, RichText};
 use lan_ip_guard::config::{config_path, load_config, save_config, AddressEntry, AppConfig};
 use lan_ip_guard::engine::{AddressRuntime, AddressStatus, Engine, EngineCommand, EngineEvent};
 use lan_ip_guard::iface::{list_interfaces, NetInterface};
-use lan_ip_guard::parse::{parse_ipv4_list, parse_ipv4_token};
+use lan_ip_guard::iface::find_iface;
+use lan_ip_guard::parse::{parse_ipv4_token, plan_batch_add, MAX_BATCH_ADDRESSES};
 use lan_ip_guard::platform::{is_elevated, privilege_hint};
 
 pub struct GuardApp {
@@ -94,22 +95,41 @@ impl GuardApp {
     }
 
     fn add_addresses(&mut self) {
-        match parse_ipv4_list(&self.new_ip) {
-            Ok(list) => {
-                for ip in list {
-                    let ip_text = ip.to_string();
-                    if self.entries.iter().any(|entry| entry.ip == ip_text) {
-                        self.push_log(format!("{ip_text} 已在列表中"));
-                        continue;
-                    }
+        let Some(iface_id) = self.selected_iface.clone() else {
+            self.push_log("请先选择网卡，再批量添加地址。".into());
+            return;
+        };
+        let Some(iface) = find_iface(&self.interfaces, &iface_id).cloned() else {
+            self.push_log("找不到所选网卡，请刷新后重试。".into());
+            return;
+        };
+        let existing: Vec<String> = self.entries.iter().map(|entry| entry.ip.clone()).collect();
+        match plan_batch_add(&self.new_ip, &iface, &existing) {
+            Ok(plan) => {
+                for ip in &plan.skipped_existing {
+                    self.push_log(format!("{ip} 已在列表中，已跳过"));
+                }
+                for (ip, reason) in &plan.rejected {
+                    self.push_log(format!("{ip} 未添加：{reason}"));
+                }
+                let note = self.new_note.trim().to_string();
+                let added = plan.accepted.len();
+                for ip in plan.accepted {
                     self.entries.push(AddressEntry {
-                        ip: ip_text,
-                        note: self.new_note.trim().to_string(),
+                        ip: ip.to_string(),
+                        note: note.clone(),
                     });
                 }
-                self.new_ip.clear();
-                self.new_note.clear();
-                self.persist();
+                if added > 0 {
+                    self.push_log(format!("已添加 {added} 个地址"));
+                    self.new_ip.clear();
+                    self.new_note.clear();
+                    self.persist();
+                } else if plan.skipped_existing.is_empty() && plan.rejected.is_empty() {
+                    self.push_log("没有可添加的地址。".into());
+                } else {
+                    self.push_log("没有新地址被加入列表。".into());
+                }
             }
             Err(err) => self.push_log(err.to_string()),
         }
@@ -242,20 +262,28 @@ impl eframe::App for GuardApp {
             }
 
             ui.separator();
+            ui.label(RichText::new("批量添加地址").strong());
+            ui.label(format!(
+                "可粘贴多行，或用逗号、分号分隔。支持地址段，例如 192.168.1.50-80 或 192.168.1.50-192.168.1.80。一次最多 {} 个地址。",
+                MAX_BATCH_ADDRESSES
+            ));
+            ui.add(
+                egui::TextEdit::multiline(&mut self.new_ip)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(4)
+                    .hint_text("例如：\n192.168.1.50-80\n192.168.1.90, 192.168.1.91"),
+            );
             ui.horizontal(|ui| {
-                ui.label("IPv4：");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_ip)
-                        .desired_width(220.0)
-                        .hint_text("例如 192.168.1.50，可填多个"),
-                );
                 ui.label("备注：");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_note)
-                        .desired_width(180.0)
-                        .hint_text("可选"),
+                        .desired_width(220.0)
+                        .hint_text("可选，会写到本次加入的每个地址"),
                 );
-                if ui.button("添加").clicked() {
+                if ui
+                    .add_enabled(!self.running, egui::Button::new("添加"))
+                    .clicked()
+                {
                     self.add_addresses();
                 }
             });
