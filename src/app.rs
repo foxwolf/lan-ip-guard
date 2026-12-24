@@ -256,10 +256,29 @@ impl eframe::App for GuardApp {
                 }
             });
 
-            if ui.button("保存当前选择").clicked() {
-                self.persist();
-                self.push_log("配置已保存。".into());
-            }
+            ui.horizontal(|ui| {
+                if ui.button("保存当前选择").clicked() {
+                    self.persist();
+                    self.push_log("配置已保存。".into());
+                }
+                if ui
+                    .add_enabled(!self.running, egui::Button::new("开始保留"))
+                    .clicked()
+                {
+                    self.start_reserve();
+                }
+                if ui
+                    .add_enabled(self.running, egui::Button::new("停止并释放"))
+                    .clicked()
+                {
+                    self.stop_reserve();
+                }
+                ui.label(if self.running {
+                    "保留进行中。程序会持续监测冲突。"
+                } else {
+                    "当前未保留。"
+                });
+            });
 
             ui.separator();
             ui.label(RichText::new("批量添加地址").strong());
@@ -270,7 +289,7 @@ impl eframe::App for GuardApp {
             ui.add(
                 egui::TextEdit::multiline(&mut self.new_ip)
                     .desired_width(f32::INFINITY)
-                    .desired_rows(4)
+                    .desired_rows(3)
                     .hint_text("例如：\n192.168.1.50-80\n192.168.1.90, 192.168.1.91"),
             );
             ui.horizontal(|ui| {
@@ -289,8 +308,11 @@ impl eframe::App for GuardApp {
             });
 
             ui.add_space(6.0);
+            let list_height = ui.available_height().max(96.0);
             egui::ScrollArea::vertical()
-                .max_height(280.0)
+                .id_salt("addr_list")
+                .max_height(list_height)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     egui::Grid::new("addr_grid")
                         .striped(true)
@@ -348,27 +370,6 @@ impl eframe::App for GuardApp {
                             }
                         });
                 });
-
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!self.running, egui::Button::new("开始保留"))
-                    .clicked()
-                {
-                    self.start_reserve();
-                }
-                if ui
-                    .add_enabled(self.running, egui::Button::new("停止并释放"))
-                    .clicked()
-                {
-                    self.stop_reserve();
-                }
-                ui.label(if self.running {
-                    "保留进行中。程序会持续监测冲突。"
-                } else {
-                    "当前未保留。"
-                });
-            });
         });
 
         if ctx.input(|i| i.viewport().close_requested()) {
