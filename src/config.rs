@@ -23,25 +23,22 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
+/// 配置文件放在当前运行程序所在目录。
+/// 优先使用可执行文件父目录，避免 Windows 以管理员身份运行时工作目录变成 System32。
 pub fn config_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            return PathBuf::from(appdata).join("lan-ip-guard");
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("lan-ip-guard");
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
             }
         }
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(".config").join("lan-ip-guard");
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if !cwd.as_os_str().is_empty() {
+            return cwd;
         }
     }
-    PathBuf::from("lan-ip-guard-config")
+    PathBuf::from(".")
 }
 
 pub fn load_config(path: &Path) -> io::Result<AppConfig> {
@@ -57,7 +54,9 @@ pub fn load_config(path: &Path) -> io::Result<AppConfig> {
 
 pub fn save_config(path: &Path, config: &AppConfig) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
     let text = serde_json::to_string_pretty(config)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -116,5 +115,46 @@ mod tests {
         let err = load_config(&path).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn config_path_is_beside_executable_or_cwd() {
+        let path = config_path();
+        assert_eq!(path.file_name().unwrap(), "config.json");
+        let dir = config_dir();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                if !parent.as_os_str().is_empty() {
+                    assert_eq!(dir, parent);
+                    return;
+                }
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            assert_eq!(dir, cwd);
+        } else {
+            assert_eq!(dir, PathBuf::from("."));
+        }
+    }
+
+    #[test]
+    fn save_config_accepts_relative_filename() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("lan-ip-guard-relative-{nanos}.json");
+        let path = PathBuf::from(&name);
+        let config = AppConfig {
+            interface_id: Some("eth-rel".into()),
+            addresses: vec![AddressEntry {
+                ip: "192.168.1.60".into(),
+                note: "相对路径".into(),
+            }],
+        };
+        save_config(&path, &config).unwrap();
+        assert_eq!(load_config(&path).unwrap(), config);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("json.tmp"));
     }
 }

@@ -82,8 +82,7 @@ Linux 上对应要求是 root，或 `CAP_NET_ADMIN` 与 `CAP_NET_RAW`。
 
 配置文件位置：
 
-- Windows：`%APPDATA%\lan-ip-guard\config.json`
-- Linux：`~/.config/lan-ip-guard/config.json`
+`config.json` 保存在当前运行程序所在目录，也就是 `lan-ip-guard.exe` 旁边。这样即使用右键“以管理员身份运行”，也不会因为工作目录变成 `C:\Windows\System32` 而写到错误位置。如果取不到可执行文件路径，则回退到当前工作目录。
 
 ## 注意
 

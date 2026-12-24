@@ -1,4 +1,4 @@
-use lan_ip_guard::config::{load_config, save_config, AddressEntry, AppConfig};
+use lan_ip_guard::config::{config_path, load_config, save_config, AddressEntry, AppConfig};
 use lan_ip_guard::conflict::{decide_claim, ClaimDecision, ProbeObservation};
 use lan_ip_guard::iface::MacAddr;
 use lan_ip_guard::iface::{Ipv4Net, NetInterface};
@@ -43,6 +43,23 @@ fn config_file_roundtrip_in_temp_dir() {
     save_config(&path, &config).unwrap();
     assert_eq!(load_config(&path).unwrap(), config);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_path_lives_next_to_running_program() {
+    let path = config_path();
+    assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("config.json"));
+    let parent = path.parent().expect("config parent");
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if !exe_dir.as_os_str().is_empty() {
+                assert_eq!(parent, exe_dir);
+                return;
+            }
+        }
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    assert_eq!(parent, cwd.as_path());
 }
 
 #[test]
