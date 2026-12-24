@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>lan-ip-guard Windows 10 远程桌面（RDP）启动失败排查与修复小结</title>
+  <style>
+    :root {
+      --bg: #f7f9fc;
+      --card: #ffffff;
+      --text: #1f2937;
+      --muted: #6b7280;
+      --border: #e5e7eb;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --ok: #15803d;
+      --ok-soft: #f0fdf4;
+      --warn: #b45309;
+      --warn-soft: #fffbeb;
+      --code-bg: #f3f4f6;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 32px 16px 48px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      line-height: 1.7;
+    }
+    .container {
+      max-width: 860px;
+      margin: 0 auto;
+    }
+    header {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 24px 28px;
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 24px;
+      line-height: 1.35;
+    }
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 18px;
+      color: var(--muted);
+      font-size: 13.5px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--ok-soft);
+      color: var(--ok);
+      border: 1px solid #bbf7d0;
+    }
+    section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px 28px;
+      margin-bottom: 16px;
+    }
+    h2 {
+      margin: 0 0 12px;
+      font-size: 18px;
+      color: #111827;
+      border-left: 4px solid var(--accent);
+      padding-left: 10px;
+    }
+    h3 {
+      margin: 14px 0 6px;
+      font-size: 15px;
+      color: #1f2937;
+    }
+    p { margin: 8px 0; }
+    ul { margin: 8px 0; padding-left: 20px; }
+    li { margin: 6px 0; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
+      font-size: 0.9em;
+      background: var(--code-bg);
+      padding: 1px 6px;
+      border-radius: 4px;
+    }
+    .callout {
+      padding: 12px 16px;
+      border-radius: 8px;
+      margin: 12px 0;
+      font-size: 14px;
+    }
+    .callout.warn {
+      background: var(--warn-soft);
+      border: 1px solid #fde68a;
+      color: #78350f;
+    }
+    .callout.info {
+      background: var(--accent-soft);
+      border: 1px solid #bfdbfe;
+      color: #1e3a8a;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 10px;
+      font-size: 14px;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 9px 12px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: #f9fafb;
+      font-weight: 600;
+    }
+    footer {
+      text-align: center;
+      color: var(--muted);
+      font-size: 12.5px;
+      margin-top: 20px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1><code>lan-ip-guard</code> Windows 10 远程桌面（RDP）启动失败排查与修复小结</h1>
+      <div class="meta">
+        <span><span class="badge">已验证解决</span></span>
+        <span>日期：2026-12-24（UTC+8）</span>
+        <span>环境：Windows 10 21H2（x64 物理机，RDP 远程桌面连接）</span>
+        <span>修复提交：<code>76fb45d</code></span>
+      </div>
+    </header>
+
+    <section>
+      <h2>1. 问题现象</h2>
+      <p>将 <code>ffcea13</code> 构建的 <code>lan-ip-guard.exe</code> 与 <code>config.json</code> 拷贝到通过远程桌面（RDP）连接的 Windows 10 21H2 物理机后：</p>
+      <ul>
+        <li>双击程序无任何窗口弹出，也没有错误提示；</li>
+        <li>在 PowerShell 中执行 <code>.\lan-ip-guard.exe</code> 后提示符立即返回，且 <code>$LASTEXITCODE</code> 为 <code>0</code>。</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>2. 根因分析（两项因素叠加）</h2>
+      <h3>2.1 远程桌面下 OpenGL 回退导致 <code>glow</code> 初始化失败</h3>
+      <p>修复前程序在所有平台都强制使用 <code>eframe::Renderer::Glow</code>（OpenGL 渲染）。在 Windows 远程桌面（RDP）会话中，系统默认会将 OpenGL 回退为微软基础软件实现（GDI Generic OpenGL 1.1），无法满足 <code>eframe / glow</code> 对 OpenGL 2.0+ 上下文的要求，导致图形界面初始化阶段直接报错退出。</p>
+
+      <h3>2.2 GUI 子系统掩盖了报错信息与退出码</h3>
+      <p>Release 构建在 <code>src/main.rs</code> 中声明了 <code>#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]</code>：</p>
+      <ul>
+        <li>进程不附着控制台窗口，<code>main() -&gt; eframe::Result&lt;()&gt;</code> 输出到标准错误（stderr）的异常信息完全不可见；</li>
+        <li>PowerShell 启动 GUI 子系统可执行文件时不会阻塞等待进程结束，因此紧接着读取 <code>$LASTEXITCODE</code> 会得到 <code>0</code>，制造出“正常退出”的假象。</li>
+      </ul>
+      <div class="callout warn">
+        总结：真正导致跑不起来的是 <strong>RDP 下的 OpenGL 1.1 限制</strong>；而“无提示、退出码为 0”是 <strong>Windows GUI 子系统吞掉 stderr 且不阻塞 PowerShell</strong> 造成的表象。
+      </div>
+    </section>
+
+    <section>
+      <h2>3. 修复方案（提交 <code>76fb45d</code>）</h2>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 24%;">改动文件</th>
+            <th>改动内容</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>Cargo.toml</code><br /><code>Cargo.lock</code></td>
+            <td>
+              按平台区分 <code>eframe 0.38.1</code> 渲染特性：
+              <ul>
+                <li><strong>Windows</strong>：通过 <code>[target.'cfg(windows)'.dependencies]</code> 额外启用 <code>wgpu</code>；同时开启 <code>windows</code> crate 的 <code>Win32_UI_WindowsAndMessaging</code> 特性。</li>
+                <li><strong>Linux</strong>：保持仅启用 <code>glow</code>，不引入 <code>wgpu</code>，避免增加 <code>lan-4171</code> 等 Linux 环境的编译开销；显式引入 <code>winit</code> 默认特性以保留 <code>x11/wayland-dlopen</code>。</li>
+              </ul>
+            </td>
+          </tr>
+          <tr>
+            <td><code>src/main.rs</code></td>
+            <td>
+              <ul>
+                <li><strong>Windows 改用 DirectX 12 + 软件回退</strong>：使用 <code>eframe::Renderer::Wgpu</code> 并限定 <code>Backends::DX12</code>。首次优先选择硬件 DX12 适配器；若启动返回错误或初始化 panic，自动切换软件适配器（<strong>WARP / Microsoft Basic Render Driver</strong>）重试一次。</li>
+                <li><strong>启动失败不再静默</strong>：使用 <code>catch_unwind</code> 捕获启动错误与初始化 panic；若启动失败，将完整错误信息写入程序所在目录的 <code>lan-ip-guard-error.log</code>，并在 Windows 上通过 <code>MessageBoxW</code> 弹出系统错误框。</li>
+              </ul>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="callout info">
+        <strong>关于 <code>lan-ip-guard-error.log</code></strong>：该文件只在启动失败或初始化 panic 时才会创建。程序正常启动后不会生成该文件，日常运行事件仍显示在界面内的日志栏。
+      </div>
+    </section>
+
+    <section>
+      <h2>4. 验证结果</h2>
+      <ul>
+        <li><strong>构建与测试</strong>：<code>cargo test --locked</code>、Linux Release 与 Windows <code>x86_64-pc-windows-gnu</code> Release 均通过。</li>
+        <li><strong>运行库依赖</strong>：新版 <code>lan-ip-guard.exe</code>（11,947,008 字节）仅导入 Windows 系统自带 DLL（含 <code>dxgi.dll</code>、<code>msvcrt.dll</code> 等），无需额外安装 VC++ Redistributable。</li>
+        <li><strong>实机验证</strong>：在远程桌面连接的 Win10 21H2 物理机上可直接正常启动，未产生 <code>lan-ip-guard-error.log</code>。</li>
+      </ul>
+    </section>
+
+    <footer>
+      lan-ip-guard · 记录于 2026-12-24 · 仓库路径 <code>E:\src\tools\lan-ip-guard\docs\windows-rdp-startup-fix.html</code>
+    </footer>
+  </div>
+</body>
+</html>
