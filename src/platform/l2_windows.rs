@@ -1,9 +1,12 @@
 use std::ffi::{CStr, CString};
 use std::ptr;
 
-use windows::core::{s, w, PCSTR};
+use windows::core::{s, w, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, FARPROC, HMODULE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+};
 
 use crate::iface::NetInterface;
 use crate::platform::l2_io::L2Io;
@@ -88,11 +91,7 @@ unsafe fn open_inner(iface: &NetInterface) -> Result<WindowsL2, String> {
 }
 
 unsafe fn load_npcap() -> Result<NpcapApi, String> {
-    let module = LoadLibraryW(w!("C:\\Windows\\System32\\Npcap\\wpcap.dll"))
-        .or_else(|_| LoadLibraryW(w!("wpcap.dll")))
-        .map_err(|_| {
-            "未检测到 Npcap。随机 MAC 模式需要安装 Npcap（建议同时安装 WinPcap API 兼容组件）。本机 MAC 模式不需要 Npcap。".to_string()
-        })?;
+    let module = load_npcap_module()?;
 
     Ok(NpcapApi {
         module,
@@ -104,6 +103,35 @@ unsafe fn load_npcap() -> Result<NpcapApi, String> {
         findalldevs: load_fn(module, s!("pcap_findalldevs"))?,
         freealldevs: load_fn(module, s!("pcap_freealldevs"))?,
     })
+}
+
+unsafe fn load_npcap_module() -> Result<HMODULE, String> {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let npcap_path = format!(r"{system_root}\System32\Npcap\wpcap.dll");
+    let npcap_wide = HSTRING::from(npcap_path.as_str());
+    // 未勾选 WinPcap 兼容模式时，Packet.dll 与 wpcap.dll 同在 System32\Npcap。
+    // LoadLibraryExW 加上 DLL_LOAD_DIR 后，Windows 会从该目录解析依赖。
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+    match LoadLibraryExW(PCWSTR(npcap_wide.as_ptr()), None, flags) {
+        Ok(module) => Ok(module),
+        Err(primary) => match LoadLibraryW(w!("wpcap.dll")) {
+            Ok(module) => Ok(module),
+            Err(fallback) => Err(format!(
+                "未检测到 Npcap。随机 MAC 模式需要安装 Npcap（建议同时安装 WinPcap API 兼容组件）。本机 MAC 模式不需要 Npcap。加载 {npcap_path} 失败：{}；回退加载 wpcap.dll 失败：{}。",
+                format_win_error(&primary),
+                format_win_error(&fallback),
+            )),
+        },
+    }
+}
+
+fn format_win_error(err: &windows::core::Error) -> String {
+    let message = err.message();
+    if message.is_empty() {
+        format!("错误码 0x{:08X}", err.code().0 as u32)
+    } else {
+        format!("错误码 0x{:08X}，{message}", err.code().0 as u32)
+    }
 }
 
 unsafe fn load_fn<T>(module: HMODULE, name: PCSTR) -> Result<T, String> {
