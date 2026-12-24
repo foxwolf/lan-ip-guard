@@ -1,4 +1,7 @@
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::conflict::ProbeObservation;
 use crate::iface::{Ipv4Net, NetInterface};
@@ -34,8 +37,36 @@ pub fn list_interfaces() -> Result<Vec<NetInterface>, String> {
     sys::list_interfaces()
 }
 
+pub fn stop_requested(stop: Option<&AtomicBool>) -> bool {
+    stop.map(|flag| flag.load(Ordering::SeqCst)).unwrap_or(false)
+}
+
+/// 可中断等待。返回 true 表示等待期间收到停止请求。
+pub fn sleep_interruptible(stop: Option<&AtomicBool>, total: Duration) -> bool {
+    let deadline = Instant::now() + total;
+    while Instant::now() < deadline {
+        if stop_requested(stop) {
+            return true;
+        }
+        let remain = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(remain.min(Duration::from_millis(40)));
+    }
+    stop_requested(stop)
+}
+
 pub fn probe(iface: &NetInterface, ip: Ipv4Addr) -> Result<ProbeObservation, String> {
-    let observation = sys::probe(iface, ip)?;
+    probe_with_stop(iface, ip, None)
+}
+
+pub fn probe_with_stop(
+    iface: &NetInterface,
+    ip: Ipv4Addr,
+    stop: Option<&AtomicBool>,
+) -> Result<ProbeObservation, String> {
+    if stop_requested(stop) {
+        return Err("已停止".into());
+    }
+    let observation = sys::probe_with_stop(iface, ip, stop)?;
     // 本机已持有该地址时，部分系统对自己地址的 ARP 探测可能无应答，但 ping 会成功。
     // 这时不能把 PingOnly 误判成“被其他设备占用”。若 ARP 明确指向其他 MAC，仍视为冲突。
     if iface.owns_ip(ip) {
@@ -50,7 +81,19 @@ pub fn probe(iface: &NetInterface, ip: Ipv4Addr) -> Result<ProbeObservation, Str
 }
 
 pub fn add_secondary_ipv4(iface: &NetInterface, ip: Ipv4Addr, net: Ipv4Net) -> Result<(), String> {
-    sys::add_secondary_ipv4(iface, ip, net)
+    add_secondary_ipv4_with_stop(iface, ip, net, None)
+}
+
+pub fn add_secondary_ipv4_with_stop(
+    iface: &NetInterface,
+    ip: Ipv4Addr,
+    net: Ipv4Net,
+    stop: Option<&AtomicBool>,
+) -> Result<(), String> {
+    if stop_requested(stop) {
+        return Err("已停止".into());
+    }
+    sys::add_secondary_ipv4_with_stop(iface, ip, net, stop)
 }
 
 pub fn remove_secondary_ipv4(iface: &NetInterface, ip: Ipv4Addr, net: Ipv4Net) -> Result<(), String> {

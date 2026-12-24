@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, RichText};
 use lan_ip_guard::config::{
-    assign_missing_macs, config_path, load_config, save_config, AddressEntry, AppConfig, MacMode,
+    assign_missing_macs, config_path, enabled_count, load_config, save_config, set_all_enabled,
+    sort_address_entries, AddressEntry, AppConfig, MacMode,
 };
 use lan_ip_guard::engine::{
     AddressRuntime, AddressStatus, Engine, EngineCommand, EngineEvent, ReserveRequest,
@@ -23,6 +24,7 @@ pub struct GuardApp {
     new_ip: String,
     new_note: String,
     running: bool,
+    stopping: bool,
     elevated: bool,
     logs: Vec<String>,
     config_file: PathBuf,
@@ -38,12 +40,17 @@ impl GuardApp {
             engine: Engine::start(),
             interfaces: Vec::new(),
             selected_iface: config.interface_id.clone(),
-            entries: config.addresses,
+            entries: {
+                let mut addresses = config.addresses;
+                sort_address_entries(&mut addresses);
+                addresses
+            },
             mac_mode: config.mac_mode,
             runtime: HashMap::new(),
             new_ip: String::new(),
             new_note: String::new(),
             running: false,
+            stopping: false,
             elevated: is_elevated(),
             logs: Vec::new(),
             config_file,
@@ -87,6 +94,7 @@ impl GuardApp {
     }
 
     fn persist(&mut self) {
+        sort_address_entries(&mut self.entries);
         let config = AppConfig {
             interface_id: self.selected_iface.clone(),
             addresses: self.entries.clone(),
@@ -129,12 +137,14 @@ impl GuardApp {
                         ip: ip.to_string(),
                         note: note.clone(),
                         mac: None,
+                        enabled: true,
                     });
                 }
                 if added > 0 {
                     if self.mac_mode == MacMode::RandomPerIp {
                         assign_missing_macs(&mut self.entries);
                     }
+                    sort_address_entries(&mut self.entries);
                     self.push_log(format!("已添加 {added} 个地址"));
                     self.new_ip.clear();
                     self.new_note.clear();
@@ -158,6 +168,10 @@ impl GuardApp {
             self.push_log("请先添加要保留的 IPv4 地址。".into());
             return;
         }
+        if self.entries.iter().all(|entry| !entry.enabled) {
+            self.push_log("请至少允许一条地址。".into());
+            return;
+        }
         for entry in &self.entries {
             if let Err(err) = parse_ipv4_token(&entry.ip) {
                 self.push_log(format!("{}：{err}", entry.ip));
@@ -168,6 +182,20 @@ impl GuardApp {
             assign_missing_macs(&mut self.entries);
         }
         self.persist();
+        for entry in &self.entries {
+            if !entry.enabled {
+                self.runtime.insert(
+                    entry.ip.clone(),
+                    AddressRuntime {
+                        ip: entry.ip.clone(),
+                        note: entry.note.clone(),
+                        status: AddressStatus::Disabled,
+                        mac: None,
+                        detail: "该地址已设为不允许，不会探测或保留。".into(),
+                    },
+                );
+            }
+        }
         let addresses = self
             .entries
             .iter()
@@ -175,13 +203,139 @@ impl GuardApp {
                 ip: entry.ip.clone(),
                 note: entry.note.clone(),
                 mac: entry.mac.clone(),
+                enabled: entry.enabled,
             })
             .collect();
+        self.engine.clear_stop();
+        self.running = true;
+        self.stopping = false;
         self.engine.send(EngineCommand::Start {
             interface_id,
             addresses,
             mac_mode: self.mac_mode,
         });
+        self.push_log("正在逐个探测并保留地址，可随时点击“停止并释放”。".into());
+    }
+
+    fn set_entry_enabled(&mut self, idx: usize, enabled: bool) {
+        let Some(entry) = self.entries.get_mut(idx) else {
+            return;
+        };
+        if entry.enabled == enabled {
+            return;
+        }
+        entry.enabled = enabled;
+        let request = ReserveRequest {
+            ip: entry.ip.clone(),
+            note: entry.note.clone(),
+            mac: entry.mac.clone(),
+            enabled,
+        };
+        let ip = entry.ip.clone();
+        let note = entry.note.clone();
+        self.persist();
+        if !enabled {
+            self.runtime.insert(
+                ip.clone(),
+                AddressRuntime {
+                    ip: ip.clone(),
+                    note,
+                    status: AddressStatus::Disabled,
+                    mac: None,
+                    detail: if self.running {
+                        "该地址已设为不允许，正在停止保留。".into()
+                    } else {
+                        "该地址已设为不允许，不会探测或保留。".into()
+                    },
+                },
+            );
+        } else if !self.running {
+            self.runtime.remove(&ip);
+        }
+        if self.running {
+            self.engine.send(EngineCommand::SetEnabled { request, enabled });
+        }
+        if enabled {
+            self.push_log(format!("{ip} 已设为允许"));
+        } else {
+            self.push_log(format!("{ip} 已设为不允许"));
+        }
+    }
+
+    fn set_all_entries_enabled(&mut self, enabled: bool) {
+        if self.entries.is_empty() {
+            self.push_log("当前没有地址可切换。".into());
+            return;
+        }
+        let pending: Vec<ReserveRequest> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.enabled != enabled)
+            .map(|entry| ReserveRequest {
+                ip: entry.ip.clone(),
+                note: entry.note.clone(),
+                mac: entry.mac.clone(),
+                enabled,
+            })
+            .collect();
+        if pending.is_empty() {
+            self.push_log(if enabled {
+                "全部地址已经是允许。".into()
+            } else {
+                "全部地址已经是不允许。".into()
+            });
+            return;
+        }
+        set_all_enabled(&mut self.entries, enabled);
+        self.persist();
+        for request in &pending {
+            if enabled {
+                if !self.running {
+                    self.runtime.remove(&request.ip);
+                }
+            } else {
+                self.runtime.insert(
+                    request.ip.clone(),
+                    AddressRuntime {
+                        ip: request.ip.clone(),
+                        note: request.note.clone(),
+                        status: AddressStatus::Disabled,
+                        mac: None,
+                        detail: if self.running {
+                            "该地址已设为不允许，正在停止保留。".into()
+                        } else {
+                            "该地址已设为不允许，不会探测或保留。".into()
+                        },
+                    },
+                );
+            }
+            if self.running {
+                self.engine.send(EngineCommand::SetEnabled {
+                    request: request.clone(),
+                    enabled,
+                });
+            }
+        }
+        if enabled {
+            self.push_log(format!("已将 {} 条地址设为允许", pending.len()));
+        } else {
+            self.push_log(format!("已将 {} 条地址设为不允许", pending.len()));
+        }
+    }
+
+    fn remove_entry(&mut self, idx: usize) {
+        if idx >= self.entries.len() {
+            return;
+        }
+        let removed = self.entries.remove(idx);
+        if self.running {
+            self.engine.send(EngineCommand::ReleaseOne {
+                ip: removed.ip.clone(),
+            });
+        }
+        self.runtime.remove(&removed.ip);
+        self.persist();
+        self.push_log(format!("已删除 {}", removed.ip));
     }
 
     fn set_mac_mode(&mut self, mode: MacMode) {
@@ -199,7 +353,18 @@ impl GuardApp {
     }
 
     fn stop_reserve(&mut self) {
-        self.engine.send(EngineCommand::Stop);
+        if self.stopping {
+            return;
+        }
+        self.stopping = true;
+        self.engine.request_stop();
+        self.push_log("正在停止…".into());
+    }
+
+    fn wait_for_release_on_exit(&mut self) {
+        self.engine.request_stop();
+        let _ = self.engine.wait_until_idle(std::time::Duration::from_secs(20));
+        self.drain_events();
     }
 
     fn drain_events(&mut self) {
@@ -209,7 +374,18 @@ impl GuardApp {
                     self.runtime.insert(runtime.ip.clone(), runtime);
                 }
                 EngineEvent::Log(text) => self.push_log(text),
-                EngineEvent::Running(running) => self.running = running,
+                EngineEvent::Running(running) => {
+                    self.running = running;
+                    if !running {
+                        self.stopping = false;
+                        for runtime in self.runtime.values_mut() {
+                            if runtime.status == AddressStatus::Probing {
+                                runtime.status = AddressStatus::Idle;
+                                runtime.detail = "已停止。".into();
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -219,7 +395,7 @@ impl eframe::App for GuardApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
         let ctx = ui.ctx().clone();
-        if self.running {
+        if self.running || self.stopping {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
 
@@ -298,18 +474,20 @@ impl eframe::App for GuardApp {
                     self.push_log("配置已保存。".into());
                 }
                 if ui
-                    .add_enabled(!self.running, egui::Button::new("开始保留"))
+                    .add_enabled(!self.running && !self.stopping, egui::Button::new("开始保留"))
                     .clicked()
                 {
                     self.start_reserve();
                 }
                 if ui
-                    .add_enabled(self.running, egui::Button::new("停止并释放"))
+                    .add_enabled(self.running && !self.stopping, egui::Button::new("停止并释放"))
                     .clicked()
                 {
                     self.stop_reserve();
                 }
-                ui.label(if self.running {
+                ui.label(if self.stopping {
+                    "正在停止…"
+                } else if self.running {
                     "保留进行中。程序会持续监测冲突。"
                 } else {
                     "当前未保留。"
@@ -369,6 +547,21 @@ impl eframe::App for GuardApp {
             });
 
             ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("地址列表").strong());
+                ui.label(format!(
+                    "已允许 {} / 共 {}",
+                    enabled_count(&self.entries),
+                    self.entries.len()
+                ));
+                if ui.button("全部允许").clicked() {
+                    self.set_all_entries_enabled(true);
+                }
+                if ui.button("全部不允许").clicked() {
+                    self.set_all_entries_enabled(false);
+                }
+            });
+            ui.label("地址很多时，可先全部不允许，再只把需要保留的一台或几台设为允许。");
             let list_height = ui.available_height().max(96.0);
             egui::ScrollArea::vertical()
                 .id_salt("addr_list")
@@ -389,6 +582,7 @@ impl eframe::App for GuardApp {
                             ui.end_row();
 
                             let mut remove_at = None;
+                            let mut enable_change = None;
                             let mut notes_changed = false;
                             for (idx, entry) in self.entries.iter_mut().enumerate() {
                                 ui.label(&entry.ip);
@@ -400,7 +594,11 @@ impl eframe::App for GuardApp {
                                     notes_changed = true;
                                 }
                                 let runtime = self.runtime.get(&entry.ip);
-                                let status = runtime.map(|r| r.status).unwrap_or(AddressStatus::Idle);
+                                let status = if entry.enabled {
+                                    runtime.map(|r| r.status).unwrap_or(AddressStatus::Idle)
+                                } else {
+                                    AddressStatus::Disabled
+                                };
                                 let runtime_mac = runtime.and_then(|r| r.mac);
                                 let virtual_mac = entry.mac.clone();
                                 ui.colored_label(status_color(status), status.label());
@@ -410,25 +608,36 @@ impl eframe::App for GuardApp {
                                     status,
                                     runtime_mac,
                                 ));
-                                ui.label(
+                                ui.label(if entry.enabled {
                                     runtime
                                         .map(|r| r.detail.as_str())
-                                        .unwrap_or("尚未开始保留"),
-                                );
-                                if ui
-                                    .add_enabled(!self.running, egui::Button::new("删除"))
-                                    .clicked()
-                                {
-                                    remove_at = Some(idx);
-                                }
+                                        .unwrap_or("尚未开始保留")
+                                } else {
+                                    "该地址已设为不允许，不会探测或保留"
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.set_min_width(220.0);
+                                    if ui.selectable_label(entry.enabled, "允许").clicked()
+                                        && !entry.enabled
+                                    {
+                                        enable_change = Some((idx, true));
+                                    }
+                                    if ui.selectable_label(!entry.enabled, "不允许").clicked()
+                                        && entry.enabled
+                                    {
+                                        enable_change = Some((idx, false));
+                                    }
+                                    if ui.button("删除").clicked() {
+                                        remove_at = Some(idx);
+                                    }
+                                });
                                 ui.end_row();
                             }
-                            if let Some(idx) = remove_at {
-                                let removed = self.entries.remove(idx);
-                                self.runtime.remove(&removed.ip);
-                                notes_changed = true;
-                            }
-                            if notes_changed {
+                            if let Some((idx, enabled)) = enable_change {
+                                self.set_entry_enabled(idx, enabled);
+                            } else if let Some(idx) = remove_at {
+                                self.remove_entry(idx);
+                            } else if notes_changed {
                                 self.persist();
                             }
                         });
@@ -436,13 +645,13 @@ impl eframe::App for GuardApp {
         });
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.engine.send(EngineCommand::Stop);
+            self.wait_for_release_on_exit();
             self.persist();
         }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.engine.send(EngineCommand::Stop);
+        self.wait_for_release_on_exit();
         self.persist();
     }
 }
@@ -475,6 +684,7 @@ fn status_color(status: AddressStatus) -> Color32 {
         AddressStatus::Reserved => Color32::from_rgb(0, 130, 70),
         AddressStatus::Conflict => Color32::from_rgb(190, 80, 0),
         AddressStatus::Error => Color32::from_rgb(180, 30, 30),
+        AddressStatus::Disabled => Color32::from_rgb(120, 120, 120),
     }
 }
 

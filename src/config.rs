@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::iface::MacAddr;
+use crate::parse::parse_ipv4_token;
 
 /// 保留地址对外应答时使用的 MAC 模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -37,6 +38,54 @@ pub struct AddressEntry {
     /// 随机 MAC 模式下该地址使用的虚拟 MAC。旧配置没有该字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
+    /// 是否允许保留该地址。旧配置没有该字段时默认为允许。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl AddressEntry {
+    pub fn new(ip: impl Into<String>, note: impl Into<String>) -> Self {
+        Self {
+            ip: ip.into(),
+            note: note.into(),
+            mac: None,
+            enabled: true,
+        }
+    }
+}
+
+/// 按 IPv4 数值升序排列。无法解析的条目排在末尾，再按字符串排序。
+pub fn sort_address_entries(entries: &mut [AddressEntry]) {
+    entries.sort_by(|left, right| compare_address_ip(&left.ip, &right.ip));
+}
+
+fn compare_address_ip(left: &str, right: &str) -> std::cmp::Ordering {
+    match (parse_ipv4_token(left), parse_ipv4_token(right)) {
+        (Ok(left_ip), Ok(right_ip)) => u32::from(left_ip).cmp(&u32::from(right_ip)),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => left.cmp(right),
+    }
+}
+
+/// 把全部条目标成允许或不允许。返回实际改动的条目数。
+pub fn set_all_enabled(entries: &mut [AddressEntry], enabled: bool) -> usize {
+    let mut changed = 0;
+    for entry in entries {
+        if entry.enabled != enabled {
+            entry.enabled = enabled;
+            changed += 1;
+        }
+    }
+    changed
+}
+
+pub fn enabled_count(entries: &[AddressEntry]) -> usize {
+    entries.iter().filter(|entry| entry.enabled).count()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -163,7 +212,10 @@ pub fn load_config(path: &Path) -> io::Result<AppConfig> {
     if text.trim().is_empty() {
         return Ok(AppConfig::default());
     }
-    serde_json::from_str(&text).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    let mut config: AppConfig =
+        serde_json::from_str(&text).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    sort_address_entries(&mut config.addresses);
+    Ok(config)
 }
 
 pub fn save_config(path: &Path, config: &AppConfig) -> io::Result<()> {
@@ -172,7 +224,9 @@ pub fn save_config(path: &Path, config: &AppConfig) -> io::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    let text = serde_json::to_string_pretty(config)
+    let mut to_save = config.clone();
+    sort_address_entries(&mut to_save.addresses);
+    let text = serde_json::to_string_pretty(&to_save)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, text)?;
@@ -210,11 +264,13 @@ mod tests {
                     ip: "192.168.1.50".into(),
                     note: "打印机预留".into(),
                     mac: None,
+                    enabled: true,
                 },
                 AddressEntry {
                     ip: "192.168.1.51".into(),
                     note: String::new(),
                     mac: None,
+                    enabled: false,
                 },
             ],
             mac_mode: MacMode::Local,
@@ -268,6 +324,7 @@ mod tests {
                 ip: "192.168.1.60".into(),
                 note: "相对路径".into(),
                 mac: None,
+                enabled: true,
             }],
             mac_mode: MacMode::Local,
         };
@@ -291,6 +348,65 @@ mod tests {
         let loaded = load_config(&path).unwrap();
         assert_eq!(loaded.mac_mode, MacMode::Local);
         assert_eq!(loaded.addresses[0].mac, None);
+        assert!(loaded.addresses[0].enabled);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn new_entry_defaults_to_enabled() {
+        let entry = AddressEntry::new("192.168.1.80", "新地址");
+        assert!(entry.enabled);
+        assert_eq!(entry.mac, None);
+    }
+
+    #[test]
+    fn old_config_without_enabled_defaults_to_allowed() {
+        let path = temp_path();
+        fs::write(
+            &path,
+            r#"{
+                "interface_id": "eth0",
+                "addresses": [
+                    {"ip": "192.168.1.50", "note": "旧配置"},
+                    {"ip": "192.168.1.51", "note": "也没有 enabled"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_config(&path).unwrap();
+        assert_eq!(loaded.addresses.len(), 2);
+        assert!(loaded.addresses.iter().all(|entry| entry.enabled));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn enabled_flag_roundtrip() {
+        let path = temp_path();
+        let config = AppConfig {
+            interface_id: Some("eth0".into()),
+            addresses: vec![
+                AddressEntry {
+                    ip: "192.168.1.50".into(),
+                    note: "允许".into(),
+                    mac: None,
+                    enabled: true,
+                },
+                AddressEntry {
+                    ip: "192.168.1.51".into(),
+                    note: "不允许".into(),
+                    mac: None,
+                    enabled: false,
+                },
+            ],
+            mac_mode: MacMode::Local,
+        };
+        save_config(&path, &config).unwrap();
+        let loaded = load_config(&path).unwrap();
+        assert_eq!(loaded, config);
+        assert!(loaded.addresses[0].enabled);
+        assert!(!loaded.addresses[1].enabled);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"enabled\": false"));
         let _ = fs::remove_file(&path);
     }
 
@@ -308,16 +424,19 @@ mod tests {
                 ip: "192.168.1.50".into(),
                 note: String::new(),
                 mac: None,
+                enabled: true,
             },
             AddressEntry {
                 ip: "192.168.1.51".into(),
                 note: String::new(),
                 mac: Some("02:00:00:00:00:01".into()),
+                enabled: true,
             },
             AddressEntry {
                 ip: "192.168.1.52".into(),
                 note: String::new(),
                 mac: Some("02:00:00:00:00:01".into()),
+                enabled: false,
             },
         ];
         assert!(assign_missing_macs(&mut entries));
@@ -333,6 +452,99 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_sort_is_numeric_not_lexicographic() {
+        let mut entries = vec![
+            AddressEntry::new("192.168.1.10", ""),
+            AddressEntry::new("192.168.1.2", ""),
+            AddressEntry::new("192.168.1.9", ""),
+            AddressEntry::new("10.0.0.1", ""),
+        ];
+        sort_address_entries(&mut entries);
+        let ips: Vec<_> = entries.iter().map(|entry| entry.ip.as_str()).collect();
+        assert_eq!(
+            ips,
+            vec!["10.0.0.1", "192.168.1.2", "192.168.1.9", "192.168.1.10"]
+        );
+    }
+
+    #[test]
+    fn invalid_entries_sort_after_valid_ipv4_by_string() {
+        let mut entries = vec![
+            AddressEntry::new("not-an-ip", ""),
+            AddressEntry::new("192.168.1.10", ""),
+            AddressEntry::new("zzz-bad", ""),
+            AddressEntry::new("192.168.1.2", ""),
+            AddressEntry::new("aaa-bad", ""),
+        ];
+        sort_address_entries(&mut entries);
+        let ips: Vec<_> = entries.iter().map(|entry| entry.ip.as_str()).collect();
+        assert_eq!(
+            ips,
+            vec![
+                "192.168.1.2",
+                "192.168.1.10",
+                "aaa-bad",
+                "not-an-ip",
+                "zzz-bad"
+            ]
+        );
+    }
+
+    #[test]
+    fn load_and_save_keep_numeric_order() {
+        let path = temp_path();
+        fs::write(
+            &path,
+            r#"{
+                "interface_id": "eth0",
+                "addresses": [
+                    {"ip": "192.168.1.10", "note": "十"},
+                    {"ip": "192.168.1.2", "note": "二"},
+                    {"ip": "192.168.1.9", "note": "九"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_config(&path).unwrap();
+        let ips: Vec<_> = loaded.addresses.iter().map(|entry| entry.ip.as_str()).collect();
+        assert_eq!(ips, vec!["192.168.1.2", "192.168.1.9", "192.168.1.10"]);
+
+        let unsorted = AppConfig {
+            interface_id: Some("eth0".into()),
+            addresses: vec![
+                AddressEntry::new("192.168.1.10", "十"),
+                AddressEntry::new("192.168.1.2", "二"),
+            ],
+            mac_mode: MacMode::Local,
+        };
+        save_config(&path, &unsorted).unwrap();
+        let saved = load_config(&path).unwrap();
+        assert_eq!(saved.addresses[0].ip, "192.168.1.2");
+        assert_eq!(saved.addresses[1].ip, "192.168.1.10");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn set_all_enabled_toggles_every_entry() {
+        let mut entries = vec![
+            AddressEntry::new("192.168.1.2", ""),
+            AddressEntry {
+                ip: "192.168.1.10".into(),
+                note: String::new(),
+                mac: None,
+                enabled: false,
+            },
+        ];
+        assert_eq!(enabled_count(&entries), 1);
+        assert_eq!(set_all_enabled(&mut entries, false), 1);
+        assert_eq!(enabled_count(&entries), 0);
+        assert!(entries.iter().all(|entry| !entry.enabled));
+        assert_eq!(set_all_enabled(&mut entries, true), 2);
+        assert_eq!(enabled_count(&entries), 2);
+        assert_eq!(set_all_enabled(&mut entries, true), 0);
+    }
+
+    #[test]
     fn random_mode_roundtrip_keeps_mac() {
         let path = temp_path();
         let config = AppConfig {
@@ -341,6 +553,7 @@ mod tests {
                 ip: "192.168.1.70".into(),
                 note: "虚拟地址".into(),
                 mac: Some("02:11:22:33:44:55".into()),
+                enabled: true,
             }],
             mac_mode: MacMode::RandomPerIp,
         };

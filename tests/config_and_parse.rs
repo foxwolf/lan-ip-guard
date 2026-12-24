@@ -1,6 +1,8 @@
 use lan_ip_guard::config::{
-    config_path, load_config, save_config, AddressEntry, AppConfig, MacMode,
+    config_path, enabled_count, load_config, save_config, set_all_enabled, sort_address_entries,
+    AddressEntry, AppConfig, MacMode,
 };
+use lan_ip_guard::engine::{enabled_requests, ReserveRequest};
 use lan_ip_guard::conflict::{decide_claim, ClaimDecision, ProbeObservation};
 use lan_ip_guard::iface::MacAddr;
 use lan_ip_guard::iface::{Ipv4Net, NetInterface};
@@ -41,11 +43,55 @@ fn config_file_roundtrip_in_temp_dir() {
             ip: "10.0.0.30".into(),
             note: "测试保留".into(),
             mac: None,
+            enabled: true,
         }],
         mac_mode: MacMode::Local,
     };
     save_config(&path, &config).unwrap();
     assert_eq!(load_config(&path).unwrap(), config);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn enabled_defaults_and_roundtrip_in_temp_dir() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("lan-ip-guard-enabled-{nanos}"));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.json");
+    fs::write(
+        &path,
+        r#"{"interface_id":"eth0","addresses":[{"ip":"10.0.0.8","note":"旧"}]}"#,
+    )
+    .unwrap();
+    let old = load_config(&path).unwrap();
+    assert!(old.addresses[0].enabled);
+
+    let config = AppConfig {
+        interface_id: Some("eth0".into()),
+        addresses: vec![
+            AddressEntry {
+                ip: "10.0.0.8".into(),
+                note: "允许".into(),
+                mac: None,
+                enabled: true,
+            },
+            AddressEntry {
+                ip: "10.0.0.9".into(),
+                note: "不允许".into(),
+                mac: None,
+                enabled: false,
+            },
+        ],
+        mac_mode: MacMode::Local,
+    };
+    save_config(&path, &config).unwrap();
+    let loaded = load_config(&path).unwrap();
+    assert_eq!(loaded, config);
+    assert!(loaded.addresses[0].enabled);
+    assert!(!loaded.addresses[1].enabled);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -118,6 +164,7 @@ fn old_and_new_mac_config_formats() {
     let old = load_config(&path).unwrap();
     assert_eq!(old.mac_mode, MacMode::Local);
     assert_eq!(old.addresses[0].mac, None);
+    assert!(old.addresses[0].enabled);
 
     let config = AppConfig {
         interface_id: Some("eth0".into()),
@@ -125,10 +172,49 @@ fn old_and_new_mac_config_formats() {
             ip: "192.168.9.11".into(),
             note: "新".into(),
             mac: Some("02:00:00:00:00:11".into()),
+            enabled: false,
         }],
         mac_mode: MacMode::RandomPerIp,
     };
     save_config(&path, &config).unwrap();
     assert_eq!(load_config(&path).unwrap(), config);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn numeric_sort_and_bulk_enable_selection() {
+    let mut entries = vec![
+        AddressEntry::new("192.168.1.10", "十"),
+        AddressEntry::new("192.168.1.2", "二"),
+        AddressEntry::new("192.168.1.9", "九"),
+    ];
+    sort_address_entries(&mut entries);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.ip.as_str())
+            .collect::<Vec<_>>(),
+        vec!["192.168.1.2", "192.168.1.9", "192.168.1.10"]
+    );
+
+    assert_eq!(set_all_enabled(&mut entries, false), 3);
+    assert_eq!(enabled_count(&entries), 0);
+    entries[1].enabled = true;
+    assert_eq!(enabled_count(&entries), 1);
+
+    let requests: Vec<ReserveRequest> = entries
+        .iter()
+        .map(|entry| ReserveRequest {
+            ip: entry.ip.clone(),
+            note: entry.note.clone(),
+            mac: entry.mac.clone(),
+            enabled: entry.enabled,
+        })
+        .collect();
+    let selected = enabled_requests(&requests);
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].ip, "192.168.1.9");
+
+    set_all_enabled(&mut entries, true);
+    assert_eq!(enabled_count(&entries), 3);
 }

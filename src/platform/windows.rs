@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,8 +19,11 @@ use windows::Win32::Networking::WinSock::{
 };
 use windows::Win32::UI::Shell::IsUserAnAdmin;
 
+use std::sync::atomic::AtomicBool;
+
 use crate::conflict::ProbeObservation;
 use crate::iface::{Ipv4Net, MacAddr, NetInterface};
+use crate::platform::{sleep_interruptible, stop_requested};
 
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 
@@ -145,21 +149,73 @@ fn ipv4_to_ipaddr(ip: Ipv4Addr) -> u32 {
     u32::from_ne_bytes(ip.octets())
 }
 
-pub fn probe(iface: &NetInterface, ip: Ipv4Addr) -> Result<ProbeObservation, String> {
-    match send_arp(iface, ip) {
-        Ok(Some(mac)) => Ok(ProbeObservation::ArpReply { mac }),
+pub fn probe_with_stop(
+    iface: &NetInterface,
+    ip: Ipv4Addr,
+    stop: Option<&AtomicBool>,
+) -> Result<ProbeObservation, String> {
+    if stop_requested(stop) {
+        return Err("已停止".into());
+    }
+    match send_arp_with_stop(iface, ip, stop) {
+        Ok(Some(mac)) => {
+            if stop_requested(stop) {
+                return Err("已停止".into());
+            }
+            Ok(ProbeObservation::ArpReply { mac })
+        }
         Ok(None) => {
-            if ping_once(ip) {
+            if stop_requested(stop) {
+                return Err("已停止".into());
+            }
+            if ping_once(ip, stop) {
                 Ok(ProbeObservation::PingOnly)
+            } else if stop_requested(stop) {
+                Err("已停止".into())
             } else {
                 Ok(ProbeObservation::Silent)
             }
         }
         Err(err) => {
-            if ping_once(ip) {
+            if stop_requested(stop) || err == "已停止" {
+                return Err("已停止".into());
+            }
+            if ping_once(ip, stop) {
                 Ok(ProbeObservation::PingOnly)
+            } else if stop_requested(stop) {
+                Err("已停止".into())
             } else {
                 Err(err)
+            }
+        }
+    }
+}
+
+fn send_arp_with_stop(
+    iface: &NetInterface,
+    ip: Ipv4Addr,
+    stop: Option<&AtomicBool>,
+) -> Result<Option<MacAddr>, String> {
+    if stop_requested(stop) {
+        return Err("已停止".into());
+    }
+    if stop.is_none() {
+        return send_arp(iface, ip);
+    }
+    let iface = iface.clone();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(send_arp(&iface, ip));
+    });
+    loop {
+        if stop_requested(stop) {
+            return Err("已停止".into());
+        }
+        match rx.recv_timeout(Duration::from_millis(40)) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("ARP 探测线程已退出".into());
             }
         }
     }
@@ -190,7 +246,10 @@ fn send_arp(iface: &NetInterface, ip: Ipv4Addr) -> Result<Option<MacAddr>, Strin
     }
 }
 
-fn ping_once(ip: Ipv4Addr) -> bool {
+fn ping_once(ip: Ipv4Addr, stop: Option<&AtomicBool>) -> bool {
+    if stop_requested(stop) {
+        return false;
+    }
     unsafe {
         let handle = match IcmpCreateFile() {
             Ok(h) => h,
@@ -202,36 +261,63 @@ fn ping_once(ip: Ipv4Addr) -> bool {
         let payload = b"lan-ip-guard";
         let reply_size = std::mem::size_of::<ICMP_ECHO_REPLY>() + payload.len() + 16;
         let mut reply = vec![0u8; reply_size];
-        let n = IcmpSendEcho(
-            handle,
-            ipv4_to_ipaddr(ip),
-            payload.as_ptr() as *const c_void,
-            payload.len() as u16,
-            None,
-            reply.as_mut_ptr() as *mut c_void,
-            reply_size as u32,
-            800,
-        );
-        let _ = IcmpCloseHandle(handle);
-        if n == 0 {
-            return false;
+        // 分段等待，便于停止请求尽快生效。
+        let deadline = Instant::now() + Duration::from_millis(800);
+        loop {
+            if stop_requested(stop) {
+                let _ = IcmpCloseHandle(handle);
+                return false;
+            }
+            let remain = deadline.saturating_duration_since(Instant::now());
+            if remain.is_zero() {
+                let _ = IcmpCloseHandle(handle);
+                return false;
+            }
+            let slice_ms = remain.as_millis().min(100) as u32;
+            let n = IcmpSendEcho(
+                handle,
+                ipv4_to_ipaddr(ip),
+                payload.as_ptr() as *const c_void,
+                payload.len() as u16,
+                None,
+                reply.as_mut_ptr() as *mut c_void,
+                reply_size as u32,
+                slice_ms.max(1),
+            );
+            if n != 0 {
+                let echo = &*(reply.as_ptr() as *const ICMP_ECHO_REPLY);
+                let ok = echo.Status == 0;
+                let _ = IcmpCloseHandle(handle);
+                return ok;
+            }
+            if Instant::now() >= deadline {
+                let _ = IcmpCloseHandle(handle);
+                return false;
+            }
         }
-        let echo = &*(reply.as_ptr() as *const ICMP_ECHO_REPLY);
-        echo.Status == 0
     }
 }
 
-pub fn add_secondary_ipv4(iface: &NetInterface, ip: Ipv4Addr, net: Ipv4Net) -> Result<(), String> {
+pub fn add_secondary_ipv4_with_stop(
+    iface: &NetInterface,
+    ip: Ipv4Addr,
+    net: Ipv4Net,
+    stop: Option<&AtomicBool>,
+) -> Result<(), String> {
     if !is_elevated() {
         return Err(privilege_hint().to_string());
     }
-    unsafe { add_secondary_inner(iface, ip, net) }
+    if stop_requested(stop) {
+        return Err("已停止".into());
+    }
+    unsafe { add_secondary_inner(iface, ip, net, stop) }
 }
 
 unsafe fn add_secondary_inner(
     iface: &NetInterface,
     ip: Ipv4Addr,
     net: Ipv4Net,
+    stop: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let mut row = MIB_UNICASTIPADDRESS_ROW::default();
     InitializeUnicastIpAddressEntry(&mut row);
@@ -255,12 +341,20 @@ unsafe fn add_secondary_inner(
         ));
     }
 
-    wait_for_dad(iface, ip)
+    wait_for_dad(iface, ip, stop)
 }
 
-unsafe fn wait_for_dad(iface: &NetInterface, ip: Ipv4Addr) -> Result<(), String> {
+unsafe fn wait_for_dad(
+    iface: &NetInterface,
+    ip: Ipv4Addr,
+    stop: Option<&AtomicBool>,
+) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        if stop_requested(stop) {
+            let _ = remove_secondary_inner(iface, ip);
+            return Err("已停止".into());
+        }
         if let Some(state) = dad_state(iface, ip) {
             if state == IpDadStatePreferred {
                 return Ok(());
@@ -273,7 +367,10 @@ unsafe fn wait_for_dad(iface: &NetInterface, ip: Ipv4Addr) -> Result<(), String>
         if Instant::now() >= deadline {
             break;
         }
-        thread::sleep(Duration::from_millis(200));
+        if sleep_interruptible(stop, Duration::from_millis(200)) {
+            let _ = remove_secondary_inner(iface, ip);
+            return Err("已停止".into());
+        }
     }
     if address_present(iface, ip)? {
         Ok(())

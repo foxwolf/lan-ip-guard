@@ -59,8 +59,8 @@ fn run_native(native_options: eframe::NativeOptions) -> eframe::Result<()> {
 
 fn viewport() -> eframe::egui::ViewportBuilder {
     eframe::egui::ViewportBuilder::default()
-        .with_inner_size([980.0, 680.0])
-        .with_min_inner_size([820.0, 520.0])
+        .with_inner_size([1080.0, 680.0])
+        .with_min_inner_size([920.0, 520.0])
         .with_title("局域网 IP 防冲突")
 }
 

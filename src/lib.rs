@@ -13,8 +13,8 @@ pub mod parse;
 pub mod platform;
 
 pub use config::{
-    assign_missing_macs, config_path, generate_random_mac, load_config, save_config, AddressEntry,
-    AppConfig, MacMode,
+    assign_missing_macs, config_path, enabled_count, generate_random_mac, load_config, save_config,
+    set_all_enabled, sort_address_entries, AddressEntry, AppConfig, MacMode,
 };
 pub use conflict::{
     classify_monitor, classify_probe, decide_claim, ClaimDecision, MonitorVerdict, Occupancy,
