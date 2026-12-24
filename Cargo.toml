@@ -8,11 +8,33 @@ license = "MIT"
 publish = false
 
 [dependencies]
-eframe = { version = "0.38.1", features = ["glow"] }
+# Linux 只启用 glow，避免把 wgpu 拉进 Linux 编译。
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+    "wayland",
+    "x11",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# eframe 默认会打开 winit/default；关掉默认特性后需自行打开，否则 Linux 会丢掉 x11/wayland-dlopen。
+winit = "0.30.13"
 
 [target.'cfg(windows)'.dependencies]
+# Windows 额外启用 wgpu，运行时走 DirectX 12，并允许回退到 WARP 软件适配器。
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+    "wgpu",
+] }
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
@@ -21,6 +43,7 @@ windows = { version = "0.101", features = [
     "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(unix)'.dependencies]
