@@ -2,8 +2,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, RichText};
-use lan_ip_guard::config::{config_path, load_config, save_config, AddressEntry, AppConfig};
-use lan_ip_guard::engine::{AddressRuntime, AddressStatus, Engine, EngineCommand, EngineEvent};
+use lan_ip_guard::config::{
+    assign_missing_macs, config_path, load_config, save_config, AddressEntry, AppConfig, MacMode,
+};
+use lan_ip_guard::engine::{
+    AddressRuntime, AddressStatus, Engine, EngineCommand, EngineEvent, ReserveRequest,
+};
 use lan_ip_guard::iface::{list_interfaces, NetInterface};
 use lan_ip_guard::iface::find_iface;
 use lan_ip_guard::parse::{parse_ipv4_token, plan_batch_add, MAX_BATCH_ADDRESSES};
@@ -14,6 +18,7 @@ pub struct GuardApp {
     interfaces: Vec<NetInterface>,
     selected_iface: Option<String>,
     entries: Vec<AddressEntry>,
+    mac_mode: MacMode,
     runtime: HashMap<String, AddressRuntime>,
     new_ip: String,
     new_note: String,
@@ -34,6 +39,7 @@ impl GuardApp {
             interfaces: Vec::new(),
             selected_iface: config.interface_id.clone(),
             entries: config.addresses,
+            mac_mode: config.mac_mode,
             runtime: HashMap::new(),
             new_ip: String::new(),
             new_note: String::new(),
@@ -44,6 +50,9 @@ impl GuardApp {
             banner: String::new(),
         };
         app.refresh_interfaces();
+        if app.mac_mode == MacMode::RandomPerIp && assign_missing_macs(&mut app.entries) {
+            app.persist();
+        }
         app.push_log(format!("配置文件：{}", app.config_file.display()));
         if !app.elevated {
             app.push_log(privilege_hint().to_string());
@@ -81,6 +90,7 @@ impl GuardApp {
         let config = AppConfig {
             interface_id: self.selected_iface.clone(),
             addresses: self.entries.clone(),
+            mac_mode: self.mac_mode,
         };
         if let Err(err) = save_config(&self.config_file, &config) {
             self.push_log(format!("保存配置失败：{err}"));
@@ -118,9 +128,13 @@ impl GuardApp {
                     self.entries.push(AddressEntry {
                         ip: ip.to_string(),
                         note: note.clone(),
+                        mac: None,
                     });
                 }
                 if added > 0 {
+                    if self.mac_mode == MacMode::RandomPerIp {
+                        assign_missing_macs(&mut self.entries);
+                    }
                     self.push_log(format!("已添加 {added} 个地址"));
                     self.new_ip.clear();
                     self.new_note.clear();
@@ -150,16 +164,38 @@ impl GuardApp {
                 return;
             }
         }
+        if self.mac_mode == MacMode::RandomPerIp {
+            assign_missing_macs(&mut self.entries);
+        }
         self.persist();
         let addresses = self
             .entries
             .iter()
-            .map(|entry| (entry.ip.clone(), entry.note.clone()))
+            .map(|entry| ReserveRequest {
+                ip: entry.ip.clone(),
+                note: entry.note.clone(),
+                mac: entry.mac.clone(),
+            })
             .collect();
         self.engine.send(EngineCommand::Start {
             interface_id,
             addresses,
+            mac_mode: self.mac_mode,
         });
+    }
+
+    fn set_mac_mode(&mut self, mode: MacMode) {
+        if self.running || self.mac_mode == mode {
+            return;
+        }
+        self.mac_mode = mode;
+        if mode == MacMode::RandomPerIp {
+            assign_missing_macs(&mut self.entries);
+            self.push_log("已切换到随机 MAC 模式，并为地址分配了虚拟 MAC。".into());
+        } else {
+            self.push_log("已切换到本机 MAC 模式。".into());
+        }
+        self.persist();
     }
 
     fn stop_reserve(&mut self) {
@@ -278,7 +314,32 @@ impl eframe::App for GuardApp {
                 } else {
                     "当前未保留。"
                 });
+                ui.separator();
+                ui.label("回应模式：");
+                let mut mode = self.mac_mode;
+                ui.add_enabled_ui(!self.running, |ui| {
+                    egui::ComboBox::from_id_salt("mac_mode")
+                        .selected_text(mode.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut mode, MacMode::Local, MacMode::Local.label());
+                            ui.selectable_value(
+                                &mut mode,
+                                MacMode::RandomPerIp,
+                                MacMode::RandomPerIp.label(),
+                            );
+                        });
+                });
+                if mode != self.mac_mode {
+                    self.set_mac_mode(mode);
+                }
             });
+            if self.mac_mode == MacMode::RandomPerIp {
+                ui.label(
+                    RichText::new("随机 MAC 模式仅建议用于有线以太网；无线网卡或开启端口安全的交换机可能会丢弃非本机 MAC 帧")
+                        .small()
+                        .color(Color32::from_rgb(140, 90, 20)),
+                );
+            }
 
             ui.separator();
             ui.label(RichText::new("批量添加地址").strong());
@@ -340,13 +401,15 @@ impl eframe::App for GuardApp {
                                 }
                                 let runtime = self.runtime.get(&entry.ip);
                                 let status = runtime.map(|r| r.status).unwrap_or(AddressStatus::Idle);
+                                let runtime_mac = runtime.and_then(|r| r.mac);
+                                let virtual_mac = entry.mac.clone();
                                 ui.colored_label(status_color(status), status.label());
-                                ui.label(
-                                    runtime
-                                        .and_then(|r| r.mac)
-                                        .map(|m| m.to_string())
-                                        .unwrap_or_else(|| "-".into()),
-                                );
+                                ui.label(mac_cell(
+                                    self.mac_mode,
+                                    virtual_mac.as_deref(),
+                                    status,
+                                    runtime_mac,
+                                ));
                                 ui.label(
                                     runtime
                                         .map(|r| r.detail.as_str())
@@ -382,6 +445,27 @@ impl eframe::App for GuardApp {
         self.engine.send(EngineCommand::Stop);
         self.persist();
     }
+}
+
+fn mac_cell(
+    mode: MacMode,
+    virtual_mac: Option<&str>,
+    status: AddressStatus,
+    runtime_mac: Option<lan_ip_guard::iface::MacAddr>,
+) -> String {
+    if status == AddressStatus::Conflict {
+        return runtime_mac
+            .map(|mac| format!("对方 {mac}"))
+            .unwrap_or_else(|| "-".into());
+    }
+    if mode == MacMode::RandomPerIp {
+        if let Some(mac) = virtual_mac {
+            return format!("虚拟 {mac}");
+        }
+    }
+    runtime_mac
+        .map(|mac| mac.to_string())
+        .unwrap_or_else(|| "-".into())
 }
 
 fn status_color(status: AddressStatus) -> Color32 {

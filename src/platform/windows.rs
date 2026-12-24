@@ -28,7 +28,7 @@ pub fn is_elevated() -> bool {
 }
 
 pub fn privilege_hint() -> &'static str {
-    "在 Windows 上向网卡添加或删除 IPv4 地址需要以管理员身份运行。请右键程序选择“以管理员身份运行”。探测占用本身通常不需要管理员权限。不需要安装 Npcap 或其他抓包驱动。"
+    "在 Windows 上向网卡添加或删除 IPv4 地址需要以管理员身份运行。请右键程序选择“以管理员身份运行”。探测占用本身通常不需要管理员权限。本机 MAC 模式不需要 Npcap；随机 MAC 模式需要安装 Npcap。"
 }
 
 pub fn list_interfaces() -> Result<Vec<NetInterface>, String> {

@@ -1,14 +1,42 @@
+use std::collections::HashSet;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::iface::MacAddr;
+
+/// 保留地址对外应答时使用的 MAC 模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum MacMode {
+    /// 把地址加到系统网卡上，由操作系统用本机 MAC 应答。
+    #[default]
+    Local,
+    /// 每个保留 IP 使用独立随机 MAC，由程序在二层直接应答。
+    RandomPerIp,
+}
+
+impl MacMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            MacMode::Local => "本机 MAC",
+            MacMode::RandomPerIp => "随机 MAC",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddressEntry {
     pub ip: String,
     #[serde(default)]
     pub note: String,
+    /// 随机 MAC 模式下该地址使用的虚拟 MAC。旧配置没有该字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -17,6 +45,92 @@ pub struct AppConfig {
     pub interface_id: Option<String>,
     #[serde(default)]
     pub addresses: Vec<AddressEntry>,
+    #[serde(default)]
+    pub mac_mode: MacMode,
+}
+
+static MAC_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// 生成本地管理单播 MAC：首字节 `(b0 & 0xfe) | 0x02`，并避开 `used` 中已有地址。
+pub fn generate_random_mac(used: &HashSet<[u8; 6]>) -> MacAddr {
+    for _ in 0..1024 {
+        let mut bytes = random_mac_bytes();
+        bytes[0] = (bytes[0] & 0xfe) | 0x02;
+        if bytes == [0; 6] || bytes == [0xff; 6] {
+            continue;
+        }
+        if !used.contains(&bytes) {
+            return MacAddr(bytes);
+        }
+    }
+    // 极端情况下退回到可预测但仍唯一的本地管理地址。
+    let mut fallback = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+    while used.contains(&fallback) {
+        let next = u32::from_be_bytes([fallback[2], fallback[3], fallback[4], fallback[5]]).wrapping_add(1);
+        fallback[2..6].copy_from_slice(&next.to_be_bytes());
+    }
+    MacAddr(fallback)
+}
+
+/// 给缺少合法 MAC 的条目补随机 MAC，并保证列表内不重复。返回是否改过配置。
+pub fn assign_missing_macs(entries: &mut [AddressEntry]) -> bool {
+    let mut used = HashSet::new();
+    let mut changed = false;
+    for entry in entries.iter_mut() {
+        if let Some(mac) = entry.mac.as_deref().and_then(MacAddr::parse) {
+            if !mac.is_zero() && !mac.is_broadcast() && used.insert(mac.0) {
+                let text = mac.to_string();
+                if entry.mac.as_deref() != Some(text.as_str()) {
+                    entry.mac = Some(text);
+                    changed = true;
+                }
+                continue;
+            }
+        }
+        let mac = generate_random_mac(&used);
+        used.insert(mac.0);
+        entry.mac = Some(mac.to_string());
+        changed = true;
+    }
+    changed
+}
+
+fn random_mac_bytes() -> [u8; 6] {
+    let mut bytes = [0u8; 6];
+    if fill_os_random(&mut bytes) {
+        return bytes;
+    }
+    let nonce = MAC_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(nonce);
+    hasher.write_u128(nanos);
+    let first = hasher.finish();
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(first);
+    hasher.write_u64(nonce.rotate_left(17));
+    let second = hasher.finish();
+    bytes[..4].copy_from_slice(&first.to_le_bytes()[..4]);
+    bytes[4..].copy_from_slice(&second.to_le_bytes()[..2]);
+    bytes
+}
+
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    #[cfg(unix)]
+    {
+        if let Ok(mut file) = fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            return file.read_exact(buf).is_ok();
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = buf;
+    }
+    false
 }
 
 pub fn config_path() -> PathBuf {
@@ -95,12 +209,15 @@ mod tests {
                 AddressEntry {
                     ip: "192.168.1.50".into(),
                     note: "打印机预留".into(),
+                    mac: None,
                 },
                 AddressEntry {
                     ip: "192.168.1.51".into(),
                     note: String::new(),
+                    mac: None,
                 },
             ],
+            mac_mode: MacMode::Local,
         };
         save_config(&path, &config).unwrap();
         let loaded = load_config(&path).unwrap();
@@ -150,11 +267,85 @@ mod tests {
             addresses: vec![AddressEntry {
                 ip: "192.168.1.60".into(),
                 note: "相对路径".into(),
+                mac: None,
             }],
+            mac_mode: MacMode::Local,
         };
         save_config(&path, &config).unwrap();
         assert_eq!(load_config(&path).unwrap(), config);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("json.tmp"));
+    }
+
+    #[test]
+    fn old_config_without_mac_fields_defaults_to_local() {
+        let path = temp_path();
+        fs::write(
+            &path,
+            r#"{
+                "interface_id": "eth0",
+                "addresses": [{"ip": "192.168.1.50", "note": "旧配置"}]
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_config(&path).unwrap();
+        assert_eq!(loaded.mac_mode, MacMode::Local);
+        assert_eq!(loaded.addresses[0].mac, None);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn random_mac_is_local_unicast_and_unique() {
+        let mut used = HashSet::new();
+        for _ in 0..32 {
+            let mac = generate_random_mac(&used);
+            assert_eq!(mac.0[0] & 0x01, 0, "must be unicast");
+            assert_eq!(mac.0[0] & 0x02, 0x02, "must be locally administered");
+            assert!(used.insert(mac.0));
+        }
+        let mut entries = vec![
+            AddressEntry {
+                ip: "192.168.1.50".into(),
+                note: String::new(),
+                mac: None,
+            },
+            AddressEntry {
+                ip: "192.168.1.51".into(),
+                note: String::new(),
+                mac: Some("02:00:00:00:00:01".into()),
+            },
+            AddressEntry {
+                ip: "192.168.1.52".into(),
+                note: String::new(),
+                mac: Some("02:00:00:00:00:01".into()),
+            },
+        ];
+        assert!(assign_missing_macs(&mut entries));
+        let macs: Vec<_> = entries
+            .iter()
+            .map(|entry| MacAddr::parse(entry.mac.as_deref().unwrap()).unwrap())
+            .collect();
+        assert_eq!(macs[1].to_string(), "02:00:00:00:00:01");
+        assert_ne!(macs[0], macs[1]);
+        assert_ne!(macs[2], macs[1]);
+        assert_ne!(macs[0], macs[2]);
+        assert!(!assign_missing_macs(&mut entries));
+    }
+
+    #[test]
+    fn random_mode_roundtrip_keeps_mac() {
+        let path = temp_path();
+        let config = AppConfig {
+            interface_id: Some("eth0".into()),
+            addresses: vec![AddressEntry {
+                ip: "192.168.1.70".into(),
+                note: "虚拟地址".into(),
+                mac: Some("02:11:22:33:44:55".into()),
+            }],
+            mac_mode: MacMode::RandomPerIp,
+        };
+        save_config(&path, &config).unwrap();
+        assert_eq!(load_config(&path).unwrap(), config);
+        let _ = fs::remove_file(&path);
     }
 }

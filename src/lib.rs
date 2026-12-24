@@ -7,10 +7,15 @@ pub mod config;
 pub mod conflict;
 pub mod engine;
 pub mod iface;
+pub mod l2;
+pub mod l2_guard;
 pub mod parse;
 pub mod platform;
 
-pub use config::{config_path, load_config, save_config, AddressEntry, AppConfig};
+pub use config::{
+    assign_missing_macs, config_path, generate_random_mac, load_config, save_config, AddressEntry,
+    AppConfig, MacMode,
+};
 pub use conflict::{
     classify_monitor, classify_probe, decide_claim, ClaimDecision, MonitorVerdict, Occupancy,
     ProbeObservation,

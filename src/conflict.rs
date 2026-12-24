@@ -57,8 +57,15 @@ pub fn decide_claim(local_mac: MacAddr, observation: ProbeObservation) -> ClaimD
 /// - ARP 指向其他 MAC，或仅 ping 通但 ARP 不是本机：冲突
 /// - 完全无应答：可能是网卡或链路问题，先记为无应答，不立刻当成被抢占
 pub fn classify_monitor(local_mac: MacAddr, observation: ProbeObservation) -> MonitorVerdict {
+    classify_monitor_allowed(&[local_mac], observation)
+}
+
+/// 随机 MAC 模式下，本机 MAC 与该 IP 的虚拟 MAC 都视为“仍由我们应答”。
+pub fn classify_monitor_allowed(allowed: &[MacAddr], observation: ProbeObservation) -> MonitorVerdict {
     match observation {
-        ProbeObservation::ArpReply { mac } if mac == local_mac => MonitorVerdict::StillOurs,
+        ProbeObservation::ArpReply { mac } if allowed.iter().any(|item| *item == mac) => {
+            MonitorVerdict::StillOurs
+        }
         ProbeObservation::ArpReply { mac } => MonitorVerdict::Conflict { mac: Some(mac) },
         ProbeObservation::PingOnly => MonitorVerdict::Conflict { mac: None },
         ProbeObservation::Silent => MonitorVerdict::NoReply,

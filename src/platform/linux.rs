@@ -24,7 +24,7 @@ pub fn is_elevated() -> bool {
 }
 
 pub fn privilege_hint() -> &'static str {
-    "在 Linux 上添加或删除网卡地址需要 root，或具备 CAP_NET_ADMIN / CAP_NET_RAW。可用 sudo 启动本程序。"
+    "在 Linux 上添加或删除网卡地址需要 root，或具备 CAP_NET_ADMIN。随机 MAC 模式收发二层帧需要 CAP_NET_RAW。可用 sudo 启动本程序。"
 }
 
 pub fn list_interfaces() -> Result<Vec<NetInterface>, String> {

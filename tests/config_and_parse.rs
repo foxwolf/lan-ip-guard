@@ -1,4 +1,6 @@
-use lan_ip_guard::config::{config_path, load_config, save_config, AddressEntry, AppConfig};
+use lan_ip_guard::config::{
+    config_path, load_config, save_config, AddressEntry, AppConfig, MacMode,
+};
 use lan_ip_guard::conflict::{decide_claim, ClaimDecision, ProbeObservation};
 use lan_ip_guard::iface::MacAddr;
 use lan_ip_guard::iface::{Ipv4Net, NetInterface};
@@ -38,7 +40,9 @@ fn config_file_roundtrip_in_temp_dir() {
         addresses: vec![AddressEntry {
             ip: "10.0.0.30".into(),
             note: "测试保留".into(),
+            mac: None,
         }],
+        mac_mode: MacMode::Local,
     };
     save_config(&path, &config).unwrap();
     assert_eq!(load_config(&path).unwrap(), config);
@@ -95,4 +99,36 @@ fn batch_range_expand_and_validate_without_lan() {
 
     let err = expand_ipv4_batch("10.1.0.1-10.1.2.1").unwrap_err();
     assert!(matches!(err, ParseError::RangeTooLarge { .. }));
+}
+
+#[test]
+fn old_and_new_mac_config_formats() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("lan-ip-guard-mac-{nanos}"));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.json");
+    fs::write(
+        &path,
+        r#"{"interface_id":"eth0","addresses":[{"ip":"192.168.9.10","note":"旧"}]}"#,
+    )
+    .unwrap();
+    let old = load_config(&path).unwrap();
+    assert_eq!(old.mac_mode, MacMode::Local);
+    assert_eq!(old.addresses[0].mac, None);
+
+    let config = AppConfig {
+        interface_id: Some("eth0".into()),
+        addresses: vec![AddressEntry {
+            ip: "192.168.9.11".into(),
+            note: "新".into(),
+            mac: Some("02:00:00:00:00:11".into()),
+        }],
+        mac_mode: MacMode::RandomPerIp,
+    };
+    save_config(&path, &config).unwrap();
+    assert_eq!(load_config(&path).unwrap(), config);
+    let _ = fs::remove_dir_all(&dir);
 }

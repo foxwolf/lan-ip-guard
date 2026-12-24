@@ -13,6 +13,12 @@ mod linux;
 #[cfg(unix)]
 use linux as sys;
 
+#[cfg(unix)]
+mod l2_linux;
+#[cfg(windows)]
+mod l2_windows;
+pub mod l2_io;
+
 #[cfg(not(any(windows, unix)))]
 compile_error!("lan-ip-guard 目前支持 Windows 与 Linux");
 
